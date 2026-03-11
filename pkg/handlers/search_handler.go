@@ -3,6 +3,7 @@ package handlers
 import (
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +23,23 @@ type SearchResponse struct {
 	Total   int                   `json:"total"`
 }
 
+const (
+	defaultSearchLimit = 50
+	maxSearchLimit     = 100
+)
+
+var searchResourceOrder = map[string]int{
+	"deployments":  1,
+	"pods":         2,
+	"daemonsets":   3,
+	"statefulsets": 4,
+	"configmaps":   5,
+	"services":     6,
+	"secrets":      7,
+	"ingresses":    8,
+	"namespaces":   9,
+}
+
 func NewSearchHandler() *SearchHandler {
 	return &SearchHandler{
 		cache: expirable.NewLRU[string, []common.SearchResult](100, nil, time.Minute*10),
@@ -33,6 +51,7 @@ func (h *SearchHandler) createCacheKey(query string) string {
 }
 
 func (h *SearchHandler) Search(c *gin.Context, query string, limit int) ([]common.SearchResult, error) {
+	limit = normalizeSearchLimit(limit)
 	var allResults []common.SearchResult
 
 	// Search in different resource types
@@ -69,11 +88,12 @@ func (h *SearchHandler) GlobalSearch(c *gin.Context) {
 	}
 
 	// Parse limit parameter
-	limitStr := c.DefaultQuery("limit", "50")
+	limitStr := c.DefaultQuery("limit", strconv.Itoa(defaultSearchLimit))
 	limit, err := strconv.Atoi(limitStr)
-	if err != nil || limit > 100 {
-		limit = 50
+	if err != nil {
+		limit = defaultSearchLimit
 	}
+	limit = normalizeSearchLimit(limit)
 
 	cacheKey := h.createCacheKey(query)
 
@@ -82,9 +102,10 @@ func (h *SearchHandler) GlobalSearch(c *gin.Context) {
 			Results: cachedResults,
 			Total:   len(cachedResults),
 		}
+		copiedCtx := c.Copy()
 		go func() {
 			// Perform search in the background to update cache
-			_, _ = h.Search(c, query, limit)
+			_, _ = h.Search(copiedCtx, query, limit)
 		}()
 		c.JSON(http.StatusOK, response)
 		return
@@ -105,21 +126,10 @@ func (h *SearchHandler) GlobalSearch(c *gin.Context) {
 }
 
 func getResourceOrder(resourceType string) int {
-	resourceOrder := map[string]int{
-		"deployments":  1,
-		"pods":         2,
-		"daemonsets":   3,
-		"statefulsets": 4,
-		"configmaps":   5,
-		"services":     6,
-		"secrets":      7,
-		"ingresses":    8,
-		"namespaces":   9,
-	}
-	if order, exists := resourceOrder[resourceType]; exists {
+	if order, exists := searchResourceOrder[resourceType]; exists {
 		return order
 	}
-	return len(resourceOrder) // Default to the end if not found
+	return len(searchResourceOrder) // Default to the end if not found
 }
 
 // sortResults sorts the search results with exact matches first, then by resource type
@@ -139,23 +149,20 @@ func sortResults(results []common.SearchResult, query string) {
 		return getResourceOrder(a.ResourceType) < getResourceOrder(b.ResourceType)
 	}
 
-	// Simple bubble sort for demonstration
-	for i := 0; i < len(exactMatches)-1; i++ {
-		for j := 0; j < len(exactMatches)-i-1; j++ {
-			if !sortByResources(exactMatches[j], exactMatches[j+1]) {
-				exactMatches[j], exactMatches[j+1] = exactMatches[j+1], exactMatches[j]
-			}
-		}
-	}
-
-	for i := 0; i < len(partialMatches)-1; i++ {
-		for j := 0; j < len(partialMatches)-i-1; j++ {
-			if !sortByResources(partialMatches[j], partialMatches[j+1]) {
-				partialMatches[j], partialMatches[j+1] = partialMatches[j+1], partialMatches[j]
-			}
-		}
-	}
+	sort.SliceStable(exactMatches, func(i, j int) bool {
+		return sortByResources(exactMatches[i], exactMatches[j])
+	})
+	sort.SliceStable(partialMatches, func(i, j int) bool {
+		return sortByResources(partialMatches[i], partialMatches[j])
+	})
 
 	// Combine results
 	copy(results, append(exactMatches, partialMatches...))
+}
+
+func normalizeSearchLimit(limit int) int {
+	if limit < 1 || limit > maxSearchLimit {
+		return defaultSearchLimit
+	}
+	return limit
 }
